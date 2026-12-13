@@ -47,4 +47,280 @@ async function loadModules(){
  const notice=document.querySelector('.notice');if(notice)notice.textContent='نسخه آزمایشی مشترک آبان؛ دسترسی بخش‌ها بر اساس نقش شماست. یادداشت‌های جدید شخصی هستند. برای مشاهده آخرین تغییرات تازه‌سازی کنید.';
 }
 const oldRender=render;render=function(){oldRender();if(cloudModules.includes(page)&&!readyModules.has(page))$('content').innerHTML='<div class="panel empty">این بخش هنوز آماده نیست؛ ساختار پایگاه داده و اتصال را بررسی کنید.</div>';else if(page==='workflows'&&!isAdmin())$('content').innerHTML='<div class="panel empty">مدیریت گردش کار در اختیار مدیران است.</div>';};
+/* Aban attendance module — uses the existing authenticated user and existing attendance RPCs. */
+labels.attendance = 'حضور و غیاب';
+icons.push('◷');
+
+let attendanceActive = null;
+let attendanceBreaks = [];
+let attendanceRows = [];
+let attendanceReports = [];
+let attendanceTodayRows = [];
+let attendanceFrom = '';
+let attendanceTo = '';
+let attendanceLoading = false;
+let attendanceBusy = false;
+let attendanceError = '';
+let attendanceClock = null;
+
+function attendanceDefaultRange(){
+  const j = jalali(today()).split('/');
+  return {from: gregorian(`${j[0]}/${j[1]}/01`), to: today()};
+}
+{
+  const r = attendanceDefaultRange();
+  attendanceFrom = r.from;
+  attendanceTo = r.to;
+}
+function attendanceNumber(n){ return Number(n || 0).toLocaleString('fa-IR'); }
+function attendanceDuration(seconds){
+  seconds = Math.max(0, Math.floor(Number(seconds) || 0));
+  const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60);
+  return `${attendanceNumber(h)} ساعت و ${attendanceNumber(m)} دقیقه`;
+}
+function attendanceTimestamp(value){
+  if(!value) return '—';
+  const d = new Date(value);
+  if(!Number.isFinite(d.getTime())) return '—';
+  return new Intl.DateTimeFormat('fa-IR',{hour:'2-digit',minute:'2-digit',timeZone:'Asia/Tehran'}).format(d);
+}
+function attendanceDateTime(value){
+  if(!value) return '—';
+  const d = new Date(value);
+  if(!Number.isFinite(d.getTime())) return '—';
+  return `${new Intl.DateTimeFormat('fa-IR-u-ca-persian',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:'Asia/Tehran'}).format(d)} · ${attendanceTimestamp(value)}`;
+}
+function attendanceMode(value){ return value === 'remote' ? 'دورکاری' : value === 'onsite' ? 'حضوری' : '—'; }
+function attendanceStatus(value){
+  return value === 'working' ? 'در حال کار' : value === 'paused' ? 'در حال استراحت' : value === 'finished' ? 'پایان‌یافته' : (value || '—');
+}
+function attendanceBreakSeconds(){
+  if(!attendanceActive) return 0;
+  const now = Date.now();
+  return attendanceBreaks.reduce((sum,b)=>{
+    const start = new Date(b.started_at).getTime();
+    const end = b.ended_at ? new Date(b.ended_at).getTime() : now;
+    return sum + (Number.isFinite(start) && Number.isFinite(end) ? Math.max(0,(end-start)/1000) : 0);
+  },0);
+}
+function attendanceWorkedSeconds(){
+  if(!attendanceActive) return 0;
+  const start = new Date(attendanceActive.started_at).getTime();
+  if(!Number.isFinite(start)) return 0;
+  return Math.max(0,(Date.now()-start)/1000-attendanceBreakSeconds());
+}
+async function attendanceLoadActive(){
+  if(!session || !me){ attendanceActive=null; attendanceBreaks=[]; return; }
+  const q = `/rest/v1/aban_attendance_sessions?select=id,user_id,work_date,work_mode,started_at,ended_at&user_id=eq.${encodeURIComponent(me.id)}&ended_at=is.null&order=started_at.desc&limit=1`;
+  const found = await api(q);
+  attendanceActive = Array.isArray(found) ? (found[0] || null) : null;
+  attendanceBreaks = attendanceActive
+    ? await api(`/rest/v1/aban_attendance_breaks?select=id,session_id,user_id,started_at,ended_at&session_id=eq.${encodeURIComponent(attendanceActive.id)}&order=started_at.asc`)
+    : [];
+  if(!Array.isArray(attendanceBreaks)) attendanceBreaks=[];
+}
+async function attendanceLoadRange(){
+  const [rows,reports] = await Promise.all([
+    api('/rest/v1/rpc/aban_attendance_summary','POST',{p_from:attendanceFrom,p_to:attendanceTo}),
+    api('/rest/v1/aban_attendance_reports?select=id,session_id,user_id,description,created_at&order=created_at.desc&limit=500')
+  ]);
+  attendanceRows = Array.isArray(rows) ? rows : [];
+  attendanceReports = Array.isArray(reports) ? reports : [];
+}
+async function attendanceLoadToday(){
+  const d=today();
+  attendanceTodayRows = await api('/rest/v1/rpc/aban_attendance_summary','POST',{p_from:d,p_to:d});
+  if(!Array.isArray(attendanceTodayRows)) attendanceTodayRows=[];
+}
+async function attendanceRefreshPage(){
+  if(!session || !me) return;
+  attendanceLoading=true;
+  attendanceError='';
+  render();
+  const errors=[];
+  try{ await attendanceLoadActive(); }catch(e){ errors.push('وضعیت فعلی: '+e.message); }
+  try{ await attendanceLoadRange(); }catch(e){ attendanceRows=[]; attendanceReports=[]; errors.push('گزارش بازه: '+e.message); }
+  try{ await attendanceLoadToday(); }catch(e){ attendanceTodayRows=[]; errors.push('گزارش امروز: '+e.message); }
+  attendanceError=errors.join(' | ');
+  attendanceLoading=false;
+  render();
+}
+function attendanceExportCsv(){
+  if(!isAdmin()) return;
+  const quote=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+  const headers=['نام عضو','تاریخ','نوع فعالیت','شروع','پایان','استراحت (ثانیه)','کارکرد (ثانیه)','وضعیت','گزارش فعالیت'];
+  const lines=[headers.map(quote).join(',')];
+  attendanceRows.forEach(r=>{
+    const notes=attendanceReports.filter(x=>x.session_id===r.session_id).map(x=>x.description).join(' | ');
+    lines.push([
+      r.full_name,displayDate(r.work_date),attendanceMode(r.work_mode),attendanceTimestamp(r.started_at),attendanceTimestamp(r.ended_at),r.break_seconds,r.worked_seconds,attendanceStatus(r.status),notes
+    ].map(quote).join(','));
+  });
+  const blob=new Blob(['\ufeff'+lines.join('\r\n')],{type:'text/csv;charset=utf-8'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');a.href=url;a.download=`aban-attendance-${attendanceFrom}-${attendanceTo}.csv`;document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
+}
+async function attendanceAction(name,args){
+  if(attendanceBusy) return;
+  attendanceBusy=true;
+  try{
+    await api('/rest/v1/rpc/'+name,'POST',args);
+    await attendanceLoadActive();
+    await attendanceLoadRange();
+    await attendanceLoadToday();
+    attendanceError='';
+  }catch(e){
+    attendanceError=e.message;
+    alert(e.message);
+  }finally{
+    attendanceBusy=false;
+    render();
+  }
+}
+function attendanceRender(){
+  const active=attendanceActive;
+  const paused=!!(active && attendanceBreaks.some(b=>!b.ended_at));
+  const reportsForRange=attendanceReports.filter(r=>attendanceRows.some(s=>s.session_id===r.session_id));
+  const memberName=id=>db.members.find(m=>m.id===id)?.title||'—';
+  const currentPanel=active ? `
+    <div class="attendance-current">
+      <div class="attendance-current-head"><div><span class="muted">وضعیت نشست جاری</span><h3>${paused?'در حال استراحت':'در حال کار'}</h3></div><span class="tag">${attendanceMode(active.work_mode)}</span></div>
+      <div class="attendance-stats">
+        <div><small>شروع کار</small><b>${attendanceDateTime(active.started_at)}</b></div>
+        <div><small>مدت کارکرد</small><b id="attendanceElapsed">${attendanceDuration(attendanceWorkedSeconds())}</b></div>
+        <div><small>زمان استراحت</small><b id="attendanceBreakElapsed">${attendanceDuration(attendanceBreakSeconds())}</b></div>
+      </div>
+      <div class="toolbar attendance-controls">
+        ${paused?'<button class="primary" id="attendanceResume">ادامه کار</button>':'<button id="attendancePause">توقف / شروع استراحت</button>'}
+        <button class="danger" id="attendanceEnd">پایان کار امروز</button>
+      </div>
+    </div>` : `
+    <div class="attendance-start">
+      <p>برای ثبت کارکرد امروز، نوع فعالیت را انتخاب و شروع کار را ثبت کنید.</p>
+      <label for="attendanceModeSelect">نوع فعالیت</label>
+      <select id="attendanceModeSelect"><option value="onsite">حضوری</option><option value="remote">دورکاری</option></select>
+      <button class="primary" id="attendanceStart" style="margin-top:12px">شروع کار</button>
+    </div>`;
+  const rows=attendanceRows.length ? `<div class="table-scroll"><table class="attendance-table"><thead><tr><th>عضو</th><th>تاریخ</th><th>نوع فعالیت</th><th>شروع</th><th>پایان</th><th>استراحت</th><th>کارکرد</th><th>وضعیت</th></tr></thead><tbody>${attendanceRows.map(r=>`<tr><td>${esc(r.full_name||memberName(r.user_id))}</td><td>${esc(displayDate(r.work_date))}</td><td>${esc(attendanceMode(r.work_mode))}</td><td>${esc(attendanceTimestamp(r.started_at))}</td><td>${esc(attendanceTimestamp(r.ended_at))}</td><td>${esc(attendanceDuration(r.break_seconds))}</td><td><b>${esc(attendanceDuration(r.worked_seconds))}</b></td><td><span class="tag">${esc(attendanceStatus(r.status))}</span></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">در این بازه سابقه‌ای برای نمایش وجود ندارد.</div>';
+  const reportList=reportsForRange.length ? reportsForRange.map(r=>{
+    const s=attendanceRows.find(x=>x.session_id===r.session_id);
+    return `<div class="attendance-report-row"><div><b>${esc(s?.full_name||memberName(r.user_id))}</b><small>${esc(s?displayDate(s.work_date):attendanceDateTime(r.created_at))} · ${esc(attendanceTimestamp(r.created_at))}</small></div><p>${esc(r.description)}</p></div>`;
+  }).join('') : '<div class="empty">گزارشی برای این بازه ثبت نشده است.</div>';
+  $('content').innerHTML=`
+    <style>
+      .attendance-grid{display:grid;grid-template-columns:minmax(280px,.8fr) minmax(0,1.2fr);gap:16px;align-items:start}
+      .attendance-current,.attendance-start{background:#f8fafb;border:1px solid #e7ecef;border-radius:12px;padding:18px}
+      .attendance-current-head{display:flex;justify-content:space-between;align-items:center;gap:12px}
+      .attendance-current-head h3{margin:4px 0 0;color:#176b70}
+      .attendance-stats{display:grid;gap:12px;margin:18px 0}
+      .attendance-stats>div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #e7ecef;padding-bottom:8px;align-items:center}
+      .attendance-stats small,.attendance-report-row small{color:#75808a;font-size:11px}
+      .attendance-stats b{text-align:left;font-size:12px}
+      .attendance-start label{display:block;margin:10px 0 5px;font-weight:bold}
+      .attendance-start select{width:100%}
+      .attendance-controls button{flex:1 1 130px}
+      .attendance-range{display:flex;gap:12px;align-items:end;flex-wrap:wrap}
+      .attendance-range .date-wrap{flex:1 1 190px}
+      .attendance-range>button{flex:0 0 auto}
+      .attendance-table{min-width:1000px}
+      .attendance-report-row{padding:12px 0;border-bottom:1px solid #edf0f1}
+      .attendance-report-row>div{display:flex;justify-content:space-between;gap:12px;align-items:center}
+      .attendance-report-row p{margin:8px 0 0;white-space:pre-wrap}
+      .attendance-error{background:#fff0f0;color:#a33;border:1px solid #f1d0d0;padding:10px 12px;border-radius:8px;margin-bottom:12px;font-size:12px}
+      @media(max-width:850px){.attendance-grid{grid-template-columns:1fr}.attendance-range .date-wrap{flex-basis:100%}}
+    </style>
+    ${attendanceError?`<div class="attendance-error">${esc(attendanceError)}</div>`:''}
+    <div class="attendance-grid">
+      <section class="panel"><h3>ثبت حضور و غیاب</h3><div class="panel-sub">شروع، توقف، ادامه و پایان کار روزانه</div>${currentPanel}
+        ${active?`<div style="margin-top:18px"><label for="attendanceReportText">گزارش فعالیت روزانه</label><textarea id="attendanceReportText" placeholder="فعالیت‌ها و خروجی‌های امروز را بنویسید..."></textarea><button class="primary" id="attendanceAddReport" style="margin-top:8px">ثبت گزارش فعالیت</button></div>`:''}
+      </section>
+      <section class="panel"><h3>${isAdmin()?'نمای کلی حضور اعضا':'خلاصه کارکرد من'}</h3><div class="panel-sub">گزارش بر اساس بازه انتخابی؛ دسترسی اعضا مطابق سطح دسترسی پایگاه داده محدود است.</div>
+        <form id="attendanceRangeForm" class="attendance-range">${dateField('attFrom',attendanceFrom)}${dateField('attTo',attendanceTo)}<button class="primary" type="submit">اعمال بازه</button>${isAdmin()?'<button type="button" id="attendanceCsv">دریافت CSV</button>':''}</form>
+        <div style="margin-top:16px">${attendanceLoading?'<div class="empty">در حال دریافت اطلاعات...</div>':rows}</div>
+      </section>
+    </div>
+    <section class="panel"><h3>گزارش‌های فعالیت ثبت‌شده</h3><div class="panel-sub">شرح فعالیت‌های ثبت‌شده در نشست‌های همین بازه</div>${reportList}</section>
+    <div class="muted" style="padding:4px 2px">محاسبه زمان بر اساس زمان ایران انجام می‌شود. کارکرد خالص، زمان استراحت را از مدت حضور کسر می‌کند.</div>`;
+  initDates();
+  $('attendanceRangeForm').onsubmit=async e=>{
+    e.preventDefault();
+    try{
+      const from=gregorian($('f_attFrom').value),to=gregorian($('f_attTo').value);
+      if(!from||!to||from>to) throw Error('بازه تاریخ معتبر نیست.');
+      attendanceFrom=from;attendanceTo=to;
+      await attendanceRefreshPage();
+    }catch(err){alert(err.message);}
+  };
+  const start=$('attendanceStart');
+  if(start) start.onclick=()=>attendanceAction('aban_attendance_start',{p_work_mode:$('attendanceModeSelect').value});
+  const pause=$('attendancePause');
+  if(pause) pause.onclick=()=>attendanceAction('aban_attendance_pause',{p_session_id:attendanceActive.id});
+  const resume=$('attendanceResume');
+  if(resume) resume.onclick=()=>attendanceAction('aban_attendance_resume',{p_session_id:attendanceActive.id});
+  const end=$('attendanceEnd');
+  if(end) end.onclick=async()=>{
+    if(!confirm('پایان کار امروز ثبت شود؟')) return;
+    if(attendanceBusy) return;
+    attendanceBusy=true;
+    try{
+      if(attendanceActive && attendanceBreaks.some(b=>!b.ended_at)) await api('/rest/v1/rpc/aban_attendance_resume','POST',{p_session_id:attendanceActive.id});
+      await api('/rest/v1/rpc/aban_attendance_end','POST',{p_session_id:attendanceActive.id});
+      await attendanceLoadActive();await attendanceLoadRange();await attendanceLoadToday();attendanceError='';
+    }catch(e){attendanceError=e.message;alert(e.message)}
+    finally{attendanceBusy=false;render();}
+  };
+  const add=$('attendanceAddReport');
+  if(add) add.onclick=async()=>{
+    const description=$('attendanceReportText').value.trim();
+    if(!description){alert('متن گزارش فعالیت را بنویسید.');return;}
+    if(attendanceBusy)return;
+    attendanceBusy=true;
+    try{
+      await api('/rest/v1/rpc/aban_attendance_add_report','POST',{p_session_id:attendanceActive.id,p_description:description});
+      await attendanceLoadRange();await attendanceLoadToday();attendanceError='';
+    }catch(e){attendanceError=e.message;alert(e.message)}
+    finally{attendanceBusy=false;render();}
+  };
+  const csv=$('attendanceCsv');if(csv)csv.onclick=attendanceExportCsv;
+  if(attendanceClock) clearInterval(attendanceClock);
+  if(active) attendanceClock=setInterval(()=>{
+    const elapsed=$('attendanceElapsed'),br=$('attendanceBreakElapsed');
+    if(elapsed)elapsed.textContent=attendanceDuration(attendanceWorkedSeconds());
+    if(br)br.textContent=attendanceDuration(attendanceBreakSeconds());
+  },30000);
+}
+
+const attendanceBaseRender=render;
+render=function(){
+  if(attendanceClock && page!=='attendance'){clearInterval(attendanceClock);attendanceClock=null;}
+  attendanceBaseRender();
+  if(page==='attendance') attendanceRender();
+};
+const attendanceBaseGo=go;
+go=function(p){page=p;render();if(p==='attendance')attendanceRefreshPage();};
+const attendanceBaseReload=reload;
+reload=async function(){
+  await attendanceBaseReload();
+  if(!session || !me) return;
+  if(page==='attendance') await attendanceRefreshPage();
+  else {
+    try{await attendanceLoadActive();}catch(e){attendanceActive=null;attendanceBreaks=[];}
+    try{await attendanceLoadToday();}catch(e){attendanceTodayRows=[];}
+    render();
+  }
+};
+const attendanceBaseClearSession=clearSession;
+clearSession=function(){
+  if(attendanceClock){clearInterval(attendanceClock);attendanceClock=null;}
+  attendanceActive=null;attendanceBreaks=[];attendanceRows=[];attendanceReports=[];attendanceTodayRows=[];attendanceError='';
+  attendanceBaseClearSession();
+};
+const attendanceBaseDashboard=dashboard;
+dashboard=function(){
+  const base=attendanceBaseDashboard();
+  const counts={working:attendanceTodayRows.filter(x=>x.status==='working').length,paused:attendanceTodayRows.filter(x=>x.status==='paused').length,finished:attendanceTodayRows.filter(x=>x.status==='finished').length};
+  const active=attendanceTodayRows.filter(x=>x.status==='working'||x.status==='paused').slice(0,5);
+  return base+`<section class="panel"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><div><h3>حضور و غیاب امروز</h3><div class="panel-sub">خلاصه وضعیت ثبت‌شده برای امروز</div></div><button onclick="go('attendance')">ورود به حضور و غیاب</button></div><div class="cards" style="margin:8px 0 0"><div class="card"><span class="muted">در حال کار</span><strong>${attendanceNumber(counts.working)}</strong></div><div class="card"><span class="muted">در حال استراحت</span><strong>${attendanceNumber(counts.paused)}</strong></div><div class="card"><span class="muted">پایان‌یافته</span><strong>${attendanceNumber(counts.finished)}</strong></div></div>${active.length?active.map(x=>`<div class="follow-row"><span>${esc(x.full_name||member(x.user_id))}</span><small>${esc(attendanceStatus(x.status))} · ${esc(attendanceMode(x.work_mode))}</small></div>`).join(''):'<div class="dash-empty">هنوز نشست فعالی برای امروز ثبت نشده است.</div>'}</section>`;
+};
+
 </script></body></html>
